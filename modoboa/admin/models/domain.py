@@ -6,7 +6,7 @@ from reversion import revisions as reversion
 
 from django.core.exceptions import ValidationError
 from django.core.management import call_command
-from django.db import models
+from django.db import models, transaction
 from django.utils import timezone
 from django.utils.encoding import force_str, smart_str
 from django.utils.functional import cached_property
@@ -15,7 +15,7 @@ from django.utils.translation import gettext as _, gettext_lazy
 import django_rq
 
 from modoboa.core import signals as core_signals
-from modoboa.core.models import User
+from modoboa.core.models import LocalConfig, User
 from modoboa.lib import validators
 from modoboa.lib.exceptions import BadRequest, Conflict
 from modoboa.parameters import tools as param_tools
@@ -23,6 +23,32 @@ from modoboa.parameters import tools as param_tools
 from .. import constants
 from .base import AdminObject
 from . import mixins
+
+
+def check_domain_name_is_available(name, model):
+    """Check that a name is not used by another kind of domain object.
+
+    Domains and domain aliases share the same namespace but are stored
+    in different tables. A lock is taken to serialize concurrent
+    creations and renames so a collision can't be introduced between
+    the check and the write.
+
+    Must be called inside a transaction.
+
+    :param str name: the name to check
+    :param model: model of the object being saved
+    """
+    from .domain_alias import DomainAlias
+
+    LocalConfig.objects.select_for_update().first()
+    for other in [Domain, DomainAlias]:
+        if other is model:
+            # Covered by the model's unique constraint
+            continue
+        if other.objects.select_for_update().filter(name=name).exists():
+            raise Conflict(
+                _("A domain or domain alias named {} already exists").format(name)
+            )
 
 
 class Domain(mixins.MessageLimitMixin, AdminObject):
@@ -33,6 +59,11 @@ class Domain(mixins.MessageLimitMixin, AdminObject):
         max_length=253,
         unique=True,
         help_text=gettext_lazy("The domain name"),
+        # Enforce the same hostname constraints as the API and CSV import
+        # paths: a name like "foobar" would otherwise be accepted here while
+        # account creation rejects "user@foobar" as an invalid email
+        # address (see #804).
+        validators=[validators.validate_hostname],
     )
     quota = models.PositiveIntegerField(
         default=0,
@@ -71,7 +102,9 @@ class Domain(mixins.MessageLimitMixin, AdminObject):
         ),
         default=False,
     )
-    dkim_key_selector = models.CharField(max_length=30, default="modoboa")
+    dkim_key_selector = models.CharField(
+        max_length=30, default="modoboa", validators=[validators.validate_dkim_selector]
+    )
     dkim_key_length = models.PositiveIntegerField(
         gettext_lazy("Key length"),
         choices=constants.DKIM_KEY_LENGTHS,
@@ -92,17 +125,23 @@ class Domain(mixins.MessageLimitMixin, AdminObject):
         self.oldname = self.name
         self.old_dkim_key_length = self.dkim_key_length
 
+    # The *_count properties below use the "_<name>" annotation when the
+    # queryset provides it (see DomainViewSet) to avoid one query per domain.
+
     @property
     def domainalias_count(self) -> int:
-        return self.domainalias_set.count()
+        count = getattr(self, "_domainalias_count", None)
+        return self.domainalias_set.count() if count is None else count
 
     @property
     def mailbox_count(self) -> int:
-        return self.mailbox_set.count()
+        count = getattr(self, "_mailbox_count", None)
+        return self.mailbox_set.count() if count is None else count
 
     @property
     def mbalias_count(self) -> int:
-        return self.alias_set.filter(internal=False).count()
+        count = getattr(self, "_mbalias_count", None)
+        return self.alias_set.filter(internal=False).count() if count is None else count
 
     @property
     def identities_count(self) -> int:
@@ -112,7 +151,8 @@ class Domain(mixins.MessageLimitMixin, AdminObject):
     @property
     def opened_alarms_count(self) -> int:
         """Number of alarms currently opened for this domain."""
-        return self.alarms.opened().count()
+        count = getattr(self, "_opened_alarms_count", None)
+        return self.alarms.opened().count() if count is None else count
 
     @property
     def admins(self):
@@ -125,6 +165,11 @@ class Domain(mixins.MessageLimitMixin, AdminObject):
             objectaccess__content_type__model="domain",
             objectaccess__object_id=self.pk,
         )
+
+    @property
+    def admins_count(self) -> int:
+        count = getattr(self, "_admins_count", None)
+        return self.admins.count() if count is None else count
 
     @property
     def aliases(self):
@@ -161,11 +206,12 @@ class Domain(mixins.MessageLimitMixin, AdminObject):
         errors = []
         if config["enable_mx_checks"] and not self.mxrecord_set.has_valids():
             errors.append("mx")
-        if (
-            config["enable_dnsbl_checks"]
-            and self.dnsblresult_set.blacklisted().exists()
-        ):
-            errors.append("dnsbl")
+        if config["enable_dnsbl_checks"]:
+            blacklisted = getattr(self, "_dnsbl_blacklisted", None)
+            if blacklisted is None:
+                blacklisted = self.dnsblresult_set.blacklisted().exists()
+            if blacklisted:
+                errors.append("dnsbl")
         if config["enable_spf_checks"] and (
             self.spf_record is None or not self.spf_record.is_valid
         ):
@@ -188,30 +234,35 @@ class Domain(mixins.MessageLimitMixin, AdminObject):
             return "ok"
         return "critical"
 
+    def _dns_record(self, rtype):
+        # Filtered in Python so a prefetched dnsrecord_set is reused; there is
+        # at most one record per type.
+        return next((r for r in self.dnsrecord_set.all() if r.type == rtype), None)
+
     @property
     def spf_record(self):
         """Return SPF record."""
-        return self.dnsrecord_set.filter(type="spf").first()
+        return self._dns_record("spf")
 
     @property
     def dkim_record(self):
         """Return DKIM record."""
-        return self.dnsrecord_set.filter(type="dkim").first()
+        return self._dns_record("dkim")
 
     @property
     def dmarc_record(self):
         """Return DMARC record."""
-        return self.dnsrecord_set.filter(type="dmarc").first()
+        return self._dns_record("dmarc")
 
     @property
     def autoconfig_record(self):
         """Return autoconfig record."""
-        return self.dnsrecord_set.filter(type="autoconfig").first()
+        return self._dns_record("autoconfig")
 
     @property
     def autodiscover_record(self):
         """Return autodiscover record."""
-        return self.dnsrecord_set.filter(type="autodiscover").first()
+        return self._dns_record("autodiscover")
 
     @cached_property
     def allocated_quota(self) -> int:
@@ -289,14 +340,37 @@ class Domain(mixins.MessageLimitMixin, AdminObject):
             ungrant_access_to_object(al, account)
 
     def save(self, *args, **kwargs):
-        """Store current data if domain is renamed."""
-        # We check that the instance exists to use m2m relationship
-        if self.pk and self.oldname != self.name:
-            self.old_mail_homes = {mb.id: mb.mail_home for mb in self.mailbox_set.all()}
-        if self.old_dkim_key_length != self.dkim_key_length:
-            self.dkim_public_key = ""
-            self.dkim_private_key_path = ""
-        super().save(*args, **kwargs)
+        """Check name and store current data if domain is renamed.
+
+        The previous name is read from the database since this instance
+        may be stale.
+        """
+        with transaction.atomic():
+            if self.pk is not None:
+                persisted_name = (
+                    Domain.objects.select_for_update()
+                    .filter(pk=self.pk)
+                    .values_list("name", flat=True)
+                    .first()
+                )
+                if persisted_name is not None:
+                    self.oldname = persisted_name
+            update_fields = kwargs.get("update_fields")
+            if update_fields is not None and "name" not in update_fields:
+                self.oldname = self.name
+            renamed = self.oldname != self.name
+            if self.pk is None or renamed:
+                check_domain_name_is_available(self.name, Domain)
+            self.old_mail_homes = None
+            # We check that the instance exists to use m2m relationship
+            if self.pk and renamed:
+                self.old_mail_homes = {
+                    mb.id: mb.mail_home for mb in self.mailbox_set.all()
+                }
+            if self.old_dkim_key_length != self.dkim_key_length:
+                self.dkim_public_key = ""
+                self.dkim_private_key_path = ""
+            super().save(*args, **kwargs)
 
     def delete(self, fromuser, keepdir=False):
         """Custom delete method."""
@@ -339,6 +413,7 @@ class Domain(mixins.MessageLimitMixin, AdminObject):
         :param str row: a list containing domain's definition
         """
         from .. import lib
+        from .domain_alias import DomainAlias
 
         if len(row) < 5:
             raise BadRequest(_("Invalid line"))
@@ -351,8 +426,9 @@ class Domain(mixins.MessageLimitMixin, AdminObject):
             validators.validate_hostname(self.name)
         except ValidationError:
             raise BadRequest(_("{}: invalid domain name").format(self.name)) from None
-        if Domain.objects.filter(name=self.name).exists():
-            raise Conflict
+        for model in [Domain, DomainAlias]:
+            if model.objects.filter(name=self.name).exists():
+                raise Conflict
         domains_must_have_authorized_mx = param_tools.get_global_parameter(
             "domains_must_have_authorized_mx"
         )
@@ -378,7 +454,7 @@ class Domain(mixins.MessageLimitMixin, AdminObject):
         if self.quota != 0 and self.default_mailbox_quota > self.quota:
             raise BadRequest(
                 _(
-                    "{}: default mailbox quota cannot be greater than domain " "quota"
+                    "{}: default mailbox quota cannot be greater than domain quota"
                 ).format(self.name)
             )
         self.enabled = row[4].strip().lower() in ["true", "1", "yes", "y"]

@@ -3,16 +3,20 @@
 import re
 
 from django.core.exceptions import ValidationError
-from django.core.validators import EmailValidator, URLValidator
+from django.core.validators import EmailValidator, RegexValidator, URLValidator
+from django.utils.deconstruct import deconstructible
 from django.utils.translation import gettext_lazy
 
 
+@deconstructible
 class HostnameValidator:
     """Validator for fqdn."""
 
     message = gettext_lazy("Enter a valid domain name")
     code = "invalid"
-    regex = re.compile(URLValidator.host_re)
+    # DNS names are case-insensitive (RFC 4343): "Example.COM" must validate
+    # like "example.com".
+    regex = re.compile(URLValidator.host_re, re.IGNORECASE)
 
     def __init__(self, message=None, code=None):
         """Constructor."""
@@ -63,3 +67,10 @@ class UTF8AndEmptyUserEmailValidator(UTF8EmailValidator):
 
 
 validate_utf8_and_empty_user_email = UTF8AndEmptyUserEmailValidator()
+
+
+# The selector is written verbatim into the rspamd DKIM selector map, so
+# anything else (whitespace, CR, LF) could inject extra map entries.
+validate_dkim_selector = RegexValidator(
+    r"\A[A-Za-z0-9._-]+\Z", gettext_lazy("Enter a valid DKIM selector")
+)

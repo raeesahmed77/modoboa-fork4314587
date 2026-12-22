@@ -4,11 +4,13 @@ import os
 import shutil
 import stat
 import tempfile
+from unittest import mock
 
 from rest_framework import serializers as drf_serializers
 from rq import SimpleWorker
 from testfixtures import compare
 
+from django.core.exceptions import ValidationError
 from django.core.management import call_command
 from django.urls import reverse
 
@@ -22,6 +24,7 @@ from modoboa.lib.tests import ModoAPITestCase, SETTINGS_SAMPLE
 
 from .. import constants
 from .. import factories
+from .. import jobs
 from ..models import Alarm, Alias, Domain
 
 
@@ -88,6 +91,30 @@ class DomainTestCase(ModoAPITestCase):
             response.json()["default_mailbox_quota"][0],
             "Cannot be greater than domain quota",
         )
+
+    def test_create_with_invalid_domain_name(self):
+        """Domain names must be valid hostnames (issue #804).
+
+        A name like "foobar" used to be accepted at domain creation while
+        account creation rejected "user@foobar" as an invalid email address.
+        """
+        values = {
+            "name": "foobar",
+            "quota": 10,
+            "default_mailbox_quota": 10,
+            "type": "domain",
+        }
+        response = self.client.post(reverse("v2:domain-list"), values, format="json")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("name", response.json())
+
+    def test_domain_name_model_validation(self):
+        """The Domain model itself must reject non-hostname names."""
+        with self.assertRaises(ValidationError) as ctx:
+            Domain(name="foobar").full_clean(exclude=["transport"])
+        self.assertIn("name", ctx.exception.message_dict)
+        # DNS names are case-insensitive: uppercase must be accepted.
+        Domain(name="Example.COM").full_clean(exclude=["transport"])
 
     def test_domain_counters(self):
         """Check counters at domain level."""
@@ -480,3 +507,57 @@ class DomainSerializerPluginSignalsTestCase(ModoAPITestCase):
         )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(self.update_calls, [("test.com", {"extra_field": "updated"})])
+
+
+class DNSChecksJobTestCase(ModoAPITestCase):
+    @classmethod
+    def setUpTestData(cls):  # NOQA:N802
+        """Create test data."""
+        super().setUpTestData()
+        factories.populate_database()
+
+    def test_concurrent_rename(self):
+        """Check the job does not restore a stale domain name."""
+        domain = Domain.objects.get(name="test.com")
+
+        def rename(checker, dom):
+            Domain.objects.filter(pk=dom.pk).update(name="renamed.example")
+
+        with mock.patch.object(jobs.DNSChecker, "run", rename):
+            jobs.launch_domain_dns_checks(domain.pk)
+        domain.refresh_from_db()
+        self.assertEqual(domain.name, "renamed.example")
+        self.assertIsNotNone(domain.last_dns_check_execution)
+
+
+class DomainRenameTestCase(ModoAPITestCase):
+    @classmethod
+    def setUpTestData(cls):  # NOQA:N802
+        """Create test data."""
+        super().setUpTestData()
+        factories.populate_database()
+
+    def test_rename_renames_accounts(self):
+        """Check accounts follow their renamed domain."""
+        domain = Domain.objects.get(name="test.com")
+        domain.name = "renamed.com"
+        domain.save()
+        user = User.objects.get(username="user@renamed.com")
+        self.assertEqual(user.email, "user@renamed.com")
+        self.assertFalse(User.objects.filter(username__endswith="@test.com").exists())
+        response = self.client.patch(
+            reverse("v2:account-detail", args=[user.pk]),
+            {"username": user.username, "first_name": "Renamed"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200)
+
+    def test_repair_renames_stale_accounts(self):
+        """Check the repair command fixes accounts of an already renamed domain."""
+        Domain.objects.filter(name="test.com").update(name="renamed.com")
+        call_command("modo", "repair", "--quiet", "--dry-run")
+        self.assertTrue(User.objects.filter(username="user@test.com").exists())
+        call_command("modo", "repair", "--quiet")
+        user = User.objects.get(username="user@renamed.com")
+        self.assertEqual(user.email, "user@renamed.com")
+        self.assertTrue(User.objects.filter(username="admin@renamed.com").exists())
